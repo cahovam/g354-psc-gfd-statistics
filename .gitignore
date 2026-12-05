@@ -1,0 +1,8 @@
+# generated results and local data (not shared)
+output/
+data/
+
+# R session files
+.Rhistory
+.RData
+.Rproj.user/
