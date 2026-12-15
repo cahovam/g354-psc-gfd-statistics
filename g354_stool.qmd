@@ -1,0 +1,1292 @@
+---
+title: "g354 - Full Analysis (short-read stools)"
+author: "Vit Dohnalek & Petra Polakovicova"
+format:
+  html:
+    embed-resources: true
+    keep-md: false
+    toc: true
+    toc-expand: 3
+    toc-depth: 6
+    toc-location: left
+    number-sections: true
+    number-depth: 6
+    code-fold: false
+    code-tools: true
+    code-summary: "Open code"
+    grid:
+      body-width: 1000px
+      sidebar-width: 600px
+      margin-width: 100px
+execute:
+  warning: false
+  message: false
+  echo: true
+editor: source
+project:
+  type: default
+  output-dir: output
+fontsize: 12 px
+---
+
+## Input and design
+
+```{r}
+params <- list(
+  asv_table = "../../Data/pilot/asv_table.tsv",
+  taxa_table = "../../Data/pilot/taxa_table.tsv",
+  metadata = "../../Data/pilot/metadata.tsv",
+  out_dir = "../Results/nov26",
+  n_rarefy = 100,
+  min_depth = 10000,
+  prev_filter = 0.10,
+  n_pc = 3,
+  n_perm = 9999,
+  nominal_t = c(V0 = -0.5, V1 = 0, V2 = 0.5, V3 = 1),
+  beta_rank =  "genus",
+  remove_nonbacterial = TRUE,
+  adherence = "../../Data/G354_GFD_adherence_clean.xlsx",   # adherence table (one row per patient)
+  adherence_rule = "gliadin",                       # "gliadin" or "label"
+  id_digits = 8                                     # PatientID -> "P" + 8 digits
+)
+```
+
+**ASV table** (`params$asv_table`): one row per ASV. The first column is `SeqID` and the other columns are samples, with raw read counts.
+
+**Taxonomy table** (`params$taxa_table`): one row per ASV, with a `SeqID` column and one column per taxonomic rank (e.g. Kingdom, Phylum, Class, Order, Family, Genus, Species).
+
+Both files can be comma- or tab-separated; the separator is detected automatically.
+
+- **Non-bacterial reads:** if `remove_nonbacterial` is true, ASVs assigned to chloroplast, mitochondria, Eukaryota or Archaea, or with no kingdom assigned, are removed before analysis.
+- **Taxonomic level:** alpha diversity is always computed on ASVs. Beta diversity uses the level set in `beta_rank`, either `ASV` or a rank such as `Genus`. Genus-level beta diversity is often more stable for a small cohort. Running it at both levels is a useful sensitivity check.
+
+**Metadata** (`params$meta`): `sample_id` (must match the column names of the ASV table), `patient`, `visit` (V0/V1/V2/V3). Optional columns:
+
+- `years_from_V1`: actual sampling time. If it is missing, the nominal times −0.5, 0, 0.5 and 1 are used.
+- `completer`: TRUE/FALSE.
+- `adherent`: TRUE/FALSE, for on-diet adherence.
+
+**Adherence table** (`params$adherence`, .xlsx or .csv/.tsv): one row per patient with `PatientID`, `population`, `adherence` and `gliadin_V1` to `gliadin_V3` (POZ/NEG). It sets `completer` and `adherent` in the metadata.
+
+- `PatientID` is rewritten as `P` plus `params$id_digits` digits with leading zeros (1262517 → P01262517) to match `PatientID` in the metadata.
+- `completer`: `population` is "completer".
+- `adherence_rule = "gliadin"`: a completer is **adherent** if gliadin is negative at both V2 and V3, and **non-adherent** if it is positive at V2 or V3. Completers with no on-diet gliadin result are unclassified. "negat V1" patients (negative before the diet too) count as adherent, as in the on-diet adherent definition of the paper.
+- `adherence_rule = "label"`: uses the `adherence` column: "OK" and "negat V1" are adherent, "failed" is non-adherent, anything else unclassified.
+
+**Model A** (change from V1 to V3) is a linear mixed model with a patient-level random intercept, fitted by REML on visits V1 and V3. Right-skewed outcomes are modelled on the log scale and reported as percentage change. The others are reported in native units. All available measurements are used, so single-visit patients are retained. V1 and V3 are both procedure visits, so the contrast is matched for bowel preparation and fasting.
+
+**Model B** (segmented run-in model) is a segmented linear mixed model with a change of slope at V1, a patient-level random intercept, and a binary procedure-visit indicator (V1 and V3 versus V0 and V2). The intervention effect is the on-diet slope minus the run-in slope, per year, with a 95% CI.
+
+**Sensitivity analyses** are Model A on the routine visits V0→V2, and the completers, on-diet adherent and non-adherent datasets.
+
+```{r}
+suppressPackageStartupMessages({
+  library(lme4); library(lmerTest); library(vegan); library(knitr); library(tidyverse); library(ggplot2); library(plotly)
+})
+set.seed(42)
+dir.create(params$out_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r}
+read_counts <- function(asv_table, text=FALSE, 
+                        line=5000,metadata=NULL){
+  # Creates a plot of library size - read count per sample
+  # inputs:
+  # asv_table - data frame with column 'SeqID' corresponding to unique ID for ASV or taxa
+  # outputs:
+  # library size plot
+  
+  where_seqid <- which(colnames(asv_table)=="SeqID")
+  counts <- as.data.frame(colSums(asv_table[,-where_seqid]))
+  counts <- counts  %>% setNames(c("Count")) %>% rownames_to_column(var="Sample")
+  max_depth <- max(counts$Count)
+  
+  if (is.null(metadata)) counts$Group <- "#071952"
+  else {
+    counts$Group <- metadata$Group
+  }
+  p_counts <- counts %>%
+    ggplot() +
+    geom_point( aes(x=reorder(Sample,Count), y=Count,color=Group), alpha=.8, show.legend = TRUE) +
+    geom_hline(yintercept = line, linetype="dashed", 
+               color = "red") + 
+    theme_classic() + 
+    theme(panel.border = element_rect(color = "black", fill = NA, size = 0)) + 
+    theme(
+      axis.text.y=element_blank(), 
+      axis.ticks.y=element_blank(),
+      legend.position='right') +
+    scale_fill_brewer(palette = "Set2") +
+    coord_flip() +
+    xlab("Sample") +
+    labs(y = "Sequencing depth") + 
+    scale_y_continuous(labels = function(x) format(x, scientific = FALSE)) + 
+    ylim(0,max_depth)
+  #theme_bw() 
+  
+  if (text) p_counts <- p_counts + 
+    geom_text(aes(x=reorder(Sample,Count), y=Count,label = Count), size = 1, hjust = -0.2) 
+  return(p_counts)
+}
+
+```
+
+```{r}
+read_any <- function(f) {
+  first <- readLines(f, n = 1)
+  sep <- if (grepl("\t", first)) "\t" else if (grepl(";", first) && !grepl(",", first)) ";" else ","
+  read.table(f, sep = sep, header = TRUE, check.names = FALSE, quote = "\"",
+             comment.char = "", stringsAsFactors = FALSE, na.strings = c("NA", ""))
+}
+
+# ASV table: rows = ASVs (SeqID), columns = samples
+asv <- read_any(params$asv_table)
+id_col <- if ("SeqID" %in% names(asv)) "SeqID" else names(asv)[1]
+asv_ids <- as.character(asv[[id_col]])
+asv <- as.matrix(asv[, setdiff(names(asv), id_col), drop = FALSE])
+storage.mode(asv) <- "numeric"
+rownames(asv) <- asv_ids
+if (any(asv != round(asv), na.rm = TRUE))
+  stop("ASV table contains non-integer values: raw read counts are required.")
+asv[is.na(asv)] <- 0
+
+# Taxonomy: SeqID + one column per rank
+tax <- read_any(params$taxa_table)
+tid <- if ("SeqID" %in% names(tax)) "SeqID" else names(tax)[1]
+rownames(tax) <- as.character(tax[[tid]]); tax[[tid]] <- NULL
+names(tax) <- tools::toTitleCase(tolower(names(tax)))
+if ("Domain" %in% names(tax) && !"Kingdom" %in% names(tax))
+  names(tax)[names(tax) == "Domain"] <- "Kingdom"
+# Treat empty / placeholder labels ("g__", "unclassified") as unassigned
+for (r in names(tax)) {
+  v <- trimws(as.character(tax[[r]]))
+  v[grepl("^[a-z]__$", v) | grepl("^(unclassified|unknown|uncultured|NA)$", v, ignore.case = TRUE)] <- NA
+  tax[[r]] <- sub("^[a-z]__", "", v)
+}
+ranks <- names(tax)
+
+missing_tax <- setdiff(rownames(asv), rownames(tax))
+if (length(missing_tax))
+  warning(length(missing_tax), " ASVs have no taxonomy row; they are kept as unassigned.")
+tax <- tax[rownames(asv), , drop = FALSE]; rownames(tax) <- rownames(asv)
+
+# Remove non-bacterial ASVs
+n_asv_raw <- nrow(asv); reads_raw <- sum(asv)
+if (isTRUE(as.logical(params$remove_nonbacterial))) {
+  txt <- apply(tax, 1, paste, collapse = ";")
+  drop_asv <- grepl("chloroplast|mitochondri|eukaryot|archaea", txt, ignore.case = TRUE) |
+              ("Kingdom" %in% ranks & is.na(tax$Kingdom))
+  asv <- asv[!drop_asv, , drop = FALSE]; tax <- tax[!drop_asv, , drop = FALSE]
+}
+n_asv_removed <- n_asv_raw - nrow(asv)
+pct_reads_removed <- 100 * (1 - sum(asv) / reads_raw)
+
+# Readable ASV label: lowest assigned rank + short ID
+asv_label <- function(ids) {
+  sapply(ids, function(i) {
+    v <- unlist(tax[i, ranks]); a <- which(!is.na(v))
+    lab <- if (length(a)) {
+      k <- max(a)
+      if (ranks[k] == "Species" && !is.na(v["Genus"])) paste(v["Genus"], v[k])
+      else paste0(v[k], " (", substr(ranks[k], 1, 1), ")")
+    } else "Unassigned"
+    paste0(lab, " [", i, "]")
+  })
+}
+
+# Samples: metadata must match the ASV-table column names
+meta <- read_any(params$metadata)
+meta$sample_id <- as.character(meta$SampleID)
+not_in_asv  <- setdiff(meta$sample_id, colnames(asv))
+not_in_meta <- setdiff(colnames(asv), meta$sample_id)
+meta <- meta[meta$sample_id %in% colnames(asv), ]
+if (nrow(meta) == 0) stop("No sample_id in the metadata matches a column of the ASV table.")
+cnt  <- t(asv[, meta$sample_id, drop = FALSE])   # samples x ASVs
+meta$visit   <- factor(meta$Visit, levels = c("V0", "V1", "V2", "V3"))
+meta$patient <- factor(meta$PatientID)
+if (!"years_from_V1" %in% names(meta))
+  meta$years_from_V1 <- params$nominal_t[as.character(meta$visit)]
+meta$t_post <- pmax(meta$years_from_V1, 0)                # on-diet time
+meta$proc   <- as.integer(meta$visit %in% c("V1", "V3"))  # procedure visit
+
+# keep only stools
+meta <- meta %>% dplyr::filter(Matrix=="STL" & !is.na(visit))
+cnt <- cnt[meta$sample_id,]
+
+# depth
+depth <- rowSums(cnt)
+keep  <- depth >= params$min_depth
+n_loaded <- length(depth); n_dropped <- sum(!keep)
+cnt <- cnt[keep, , drop = FALSE]; meta <- meta[keep, ]; depth <- depth[keep]
+cnt <- cnt[, colSums(cnt) > 0, drop = FALSE]
+rare_depth <- if (is.na(params$min_depth)) min(depth) else params$min_depth
+```
+
+The ASV table has `r n_asv_raw` ASVs. `r n_asv_removed` non-bacterial or unassigned ASVs were removed, accounting for `r sprintf("%.2f", pct_reads_removed)`% of reads. `r length(not_in_asv)` metadata samples were not found in the ASV table`r if (length(not_in_asv)) paste0(" (", paste(head(not_in_asv, 10), collapse = ", "), if (length(not_in_asv) > 10) ", ...", ")") else ""`. `r length(not_in_meta)` ASV-table columns had no metadata row and were ignored`r if (length(not_in_meta)) paste0(" (", paste(head(not_in_meta, 10), collapse = ", "), if (length(not_in_meta) > 10) ", ...", ")") else ""`.
+
+`r n_loaded` samples were loaded and `r n_dropped` were dropped for having fewer than `r params$min_depth` reads. The analysis uses `r nrow(cnt)` samples from `r length(unique(meta$patient))` patients and `r ncol(cnt)` ASVs. The rarefaction depth for alpha diversity is `r format(rare_depth, big.mark = ",")` reads.
+
+### Adherence
+
+```{r}
+read_adherence <- function(f) {
+  if (grepl("\\.xlsx?$", f, ignore.case = TRUE)) as.data.frame(readxl::read_excel(f)) else read_any(f)
+}
+adh <- read_adherence(params$adherence) %>%
+  rename_with(trimws) %>%
+  mutate(
+    digits  = gsub("\\D", "", as.character(PatientID)),
+    patient = paste0("P", strrep("0", pmax(params$id_digits - nchar(digits), 0)), digits),
+    across(starts_with("gliadin_"), ~ na_if(toupper(trimws(as.character(.x))), "")),
+    completer  = trimws(population) == "completer",
+    pos_ondiet = gliadin_V2 %in% "POZ" | gliadin_V3 %in% "POZ",
+    any_ondiet = !is.na(gliadin_V2) | !is.na(gliadin_V3),
+    adherent_gliadin = case_when(!completer | !any_ondiet ~ NA,
+                                 pos_ondiet ~ FALSE,
+                                 TRUE ~ TRUE),
+    adherent_label = case_when(!completer ~ NA,
+                               trimws(adherence) %in% c("OK", "negat V1") ~ TRUE,
+                               trimws(adherence) %in% "failed" ~ FALSE,
+                               TRUE ~ NA),
+    adherent = if (params$adherence_rule == "label") adherent_label else adherent_gliadin
+  )
+if (any(nchar(adh$digits) > params$id_digits))
+  stop("PatientID longer than ", params$id_digits, " digits: ",
+       paste(adh$PatientID[nchar(adh$digits) > params$id_digits], collapse = ", "))
+if (any(duplicated(adh$patient))) stop("Duplicated PatientID in the adherence table.")
+
+# completer / adherent onto every sample
+idx <- match(as.character(meta$patient), adh$patient)
+meta$completer <- adh$completer[idx] %in% TRUE
+meta$adherent  <- adh$adherent[idx]
+stool_not_in_adh  <- setdiff(unique(as.character(meta$patient)), adh$patient)
+adh_comp_no_stool <- setdiff(adh$patient[adh$completer], as.character(meta$patient))
+write.csv(adh, file.path(params$out_dir, "adherence_classification.csv"), row.names = FALSE)
+
+# adherence label against the gliadin-based classification
+adh %>%
+  mutate(gliadin_rule = case_when(is.na(adherent_gliadin) ~ "unclassified",
+                                  adherent_gliadin ~ "adherent",
+                                  TRUE ~ "non-adherent")) %>%
+  count(adherence, gliadin_rule) %>%
+  pivot_wider(names_from = gliadin_rule, values_from = n, values_fill = 0) %>%
+  kable(caption = "Adherence label (rows) against the gliadin-based classification, all patients in the adherence table.")
+```
+
+```{r}
+meta %>%
+  distinct(patient, completer, adherent) %>%
+  mutate(group = case_when(!completer ~ "not completer",
+                           is.na(adherent) ~ "completer, unclassified",
+                           adherent ~ "completer, on-diet adherent",
+                           TRUE ~ "completer, non-adherent")) %>%
+  count(group, name = "patients with stool") %>%
+  kable(caption = sprintf("Patients with stool samples by group (rule: %s).", params$adherence_rule))
+```
+
+`r length(stool_not_in_adh)` stool patient(s) are not in the adherence table`r if (length(stool_not_in_adh)) paste0(" (", paste(head(stool_not_in_adh, 10), collapse = ", "), ")") else ""`; they count as non-completers. `r length(adh_comp_no_stool)` completer(s) in the adherence table have no stool samples.
+
+### Samples and sequencing depth by visit
+
+Bowel preparation can change stool biomass and read depth. A systematically lower depth at V1 and V3 is a first sign that procedure-visit samples were collected after preparation.
+
+```{r}
+tab <- do.call(rbind, lapply(levels(meta$visit), function(v) {
+  d <- depth[meta$visit == v]
+  data.frame(visit = v, n = length(d),
+             median_reads = round(median(d)),
+             Q1 = round(quantile(d, .25)), Q3 = round(quantile(d, .75)))
+}))
+rownames(tab) <- NULL
+write.csv(tab, file.path(params$out_dir, "depth_by_visit.csv"), row.names = FALSE)
+tab
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 5
+read_counts(cnt %>% t() %>% as.data.frame() %>% rownames_to_column("SeqID"),
+            line = params$min_depth,metadata = meta)
+```
+
+## Diversity measures
+
+### Alpha diversity
+
+Each value is the mean over `r params$n_rarefy` rarefactions to the same depth.
+
+```{r,eval=FALSE}
+alpha_sum <- matrix(0, nrow(cnt), 3,
+  dimnames = list(rownames(cnt), c("richness", "shannon", "invsimpson")))
+for (i in seq_len(params$n_rarefy)) {
+  r <- rrarefy(cnt[depth >= rare_depth, , drop = FALSE], rare_depth)
+  H <- diversity(r, "shannon")
+  alpha_sum[rownames(r), ] <- alpha_sum[rownames(r), ] +
+    cbind(rowSums(r > 0), H, diversity(r, "invsimpson"))
+}
+
+alpha <- as.data.frame(alpha_sum / params$n_rarefy)
+write.table(alpha,file.path(params$out_dir, "alpha_data.tsv"),quote = FALSE,
+            sep="\t")
+
+```
+
+```{r}
+alpha <- read.table(file.path(params$out_dir, "alpha_data.tsv"))
+meta  <- cbind(meta, alpha[meta$sample_id, ])
+
+alpha_desc <- do.call(rbind, lapply(c("richness", "shannon","invsimpson"), function(y)
+  data.frame(measure = y, t(sapply(levels(meta$visit), function(v) {
+    x <- meta[[y]][meta$visit == v]
+    sprintf("%.2f (%.2f-%.2f)", median(x, na.rm = TRUE),
+            quantile(x, .25, na.rm = TRUE), quantile(x, .75, na.rm = TRUE))
+  })))))
+alpha_desc
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 5
+cols <- c(V0 = "#9e9e9e", V1 = "#2c7bb6", V2 = "#abd9e9", V3 = "#d7191c")
+
+alpha_long <- pivot_longer(meta, c(richness, shannon, invsimpson),
+                           names_to = "measure", values_to = "value")
+alpha_long$measure <- factor(alpha_long$measure,
+  levels = c("richness", "shannon","invsimpson"),
+  labels = c("Observed richness", "Shannon", "Inverse Simpson"))
+
+ggplot(alpha_long, aes(visit, value)) +
+  # shade the procedure visits (bowel preparation)
+  annotate("rect", xmin = c(1.5, 3.5), xmax = c(2.5, 4.5),
+           ymin = -Inf, ymax = Inf, fill = "grey94") +
+  stat_boxplot(geom = "errorbar", width = 0.25) +   # whisker caps
+  geom_boxplot(aes(fill = visit), width = 0.55, outliers = TRUE, alpha = 1) +
+  geom_line(aes(group = patient), colour = "grey40", alpha = 0.25) +
+  geom_vline(xintercept = 2, linetype = "dashed", colour = "grey30") +  # diet start
+  scale_fill_manual(values = cols, guide = "none") +
+  scale_y_log10() +
+  facet_wrap(~ measure, scales = "free_y") +
+  labs(x = NULL, y = "Effective number of ASVs (log scale)") +
+  theme_classic() +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(face = "bold"))
+```
+
+### Beta diversity: Aitchison geometry
+
+Beta diversity is computed at the **`r params$beta_rank`** level. When a rank is chosen, ASV counts are summed within each taxon at that rank. ASVs not assigned at that rank are grouped under their lowest assigned rank (e.g. "Lachnospiraceae (unassigned Genus)") rather than dropped. The analysis keeps taxa present in at least `r 100 * params$prev_filter`% of samples. Counts are CLR-transformed with a pseudocount of 0.5. PCA on CLR data is PCoA on the Aitchison distance. Each sample's score on the first `r params$n_pc` axes is a per-sample number, so it goes through Model A and Model B like any biochemical parameter.
+
+```{r}
+beta_rank <- params$beta_rank
+if (toupper(beta_rank) != "ASV") beta_rank <- tools::toTitleCase(tolower(beta_rank))
+if (toupper(beta_rank) == "ASV") {
+  cnt_beta <- cnt
+  colnames(cnt_beta) <- asv_label(colnames(cnt))
+} else {
+  if (!beta_rank %in% ranks) stop("beta_rank '", beta_rank, "' not in taxonomy columns: ",
+                                  paste(ranks, collapse = ", "))
+  k <- match(beta_rank, ranks)
+  grp <- sapply(colnames(cnt), function(i) {
+    v <- unlist(tax[i, ranks[seq_len(k)]])
+    if (!is.na(v[k])) return(v[k])
+    a <- which(!is.na(v))
+    if (length(a)) paste0(v[max(a)], " (unassigned ", beta_rank, ")") else "Unassigned"
+  })
+  cnt_beta <- t(rowsum(t(cnt), grp))
+}
+
+# filtering - prevalence
+prev <- colMeans(cnt_beta > 0)
+cntf <- cnt_beta[, prev >= params$prev_filter, drop = FALSE]
+clr_mat <- function(m) { l <- log(m + 0.5); l - rowMeans(l) }
+X  <- clr_mat(cntf)
+pc <- prcomp(X, center = TRUE, scale. = FALSE)
+var_expl <- 100 * pc$sdev^2 / sum(pc$sdev^2)
+for (k in seq_len(params$n_pc)) meta[[paste0("PC", k)]] <- pc$x[meta$sample_id, k]
+```
+
+```{r}
+# Variance explained by each PC
+eig     <- pc$sdev^2
+eig     <- eig[eig > 1e-10]                       # drop the zero CLR dimension
+pct     <- 100 * eig / sum(eig)
+n_show  <- 10
+
+# Broken-stick expectation: share each PC would get if variance were split at random
+p_dim   <- length(eig)
+bstick  <- 100 * sapply(seq_len(p_dim), function(k) sum(1 / (k:p_dim)) / p_dim)
+
+# Permutation null (parallel analysis): shuffle each genus independently across
+# samples, redo CLR + PCA, and record the % variance of each PC
+n_perm_pca <- 999
+null_pct <- replicate(n_perm_pca, {
+  Xp <- clr_mat(apply(cntf, 2, sample))
+  e  <- prcomp(Xp, center = TRUE, scale. = FALSE)$sdev^2
+  100 * e[seq_len(n_show)] / sum(e)
+})
+p_perm  <- sapply(seq_len(n_show), function(k)
+  (1 + sum(null_pct[k, ] >= pct[k])) / (n_perm_pca + 1))
+
+pc_var <- data.frame(
+  PC            = factor(paste0("PC", seq_len(n_show)), levels = paste0("PC", seq_len(n_show))),
+  pct_var       = pct[seq_len(n_show)],
+  cum_pct       = cumsum(pct)[seq_len(n_show)],
+  broken_stick  = bstick[seq_len(n_show)],
+  null_median   = apply(null_pct, 1, median),
+  null_95       = apply(null_pct, 1, quantile, 0.95),
+  p_perm        = p_perm)
+write.csv(pc_var, file.path(params$out_dir, "aitchison_pc_variance_test.csv"), row.names = FALSE)
+
+pc_var %>%
+  mutate(across(c(pct_var, cum_pct, broken_stick, null_median, null_95), ~ round(.x, 1)),
+         p_perm = format.pval(p_perm, digits = 2, eps = 1 / (n_perm_pca + 1))) %>%
+  kable(col.names = c("PC", "% variance", "Cumulative %", "Broken stick %",
+                      "Null median %", "Null 95th %", "p (permutation)"),
+        caption = sprintf("Variance explained by each Aitchison PC, against the broken-stick expectation and a permutation null (%d permutations, genera shuffled independently across samples).", n_perm_pca))
+
+# Scree plot
+pc_var %>%
+  ggplot(aes(PC)) +
+  geom_col(aes(y = pct_var), fill = "#2c7bb6", width = 0.6) +
+  geom_line(aes(y = broken_stick, group = 1, linetype = "Broken stick"), colour = "grey30") +
+  geom_point(aes(y = null_95, shape = "Permutation 95th percentile"), colour = "#d7191c", size = 2.5) +
+  scale_linetype_manual(values = c("Broken stick" = "dashed"), name = NULL) +
+  scale_shape_manual(values = c("Permutation 95th percentile" = 4), name = NULL) +
+  labs(x = NULL, y = "% of variance explained") +
+  theme_classic() +
+  theme(legend.position = "bottom")
+
+# How much of each PC is between-patient vs visit?
+pc_part <- map_dfr(seq_len(params$n_pc), function(k) {
+  y   <- meta[[paste0("PC", k)]]
+  fit <- lmer(y ~ visit + (1 | patient), data = meta, REML = TRUE)
+  vc  <- as.data.frame(VarCorr(fit))
+  v_pat <- vc$vcov[vc$grp == "patient"]; v_res <- vc$vcov[vc$grp == "Residual"]
+  v_vis <- var(as.vector(model.matrix(fit) %*% fixef(fit)))
+  tot <- v_pat + v_res + v_vis
+  tibble(PC = paste0("PC", k), `% variance` = round(pct[k], 1),
+         `Between patients %` = round(100 * v_pat / tot, 1),
+         `Visit %` = round(100 * v_vis / tot, 1),
+         `Within patient, residual %` = round(100 * v_res / tot, 1))
+})
+kable(pc_part, caption = "Share of each PC score's variance due to differences between patients, to visit, and to residual within-patient variation (mixed model, patient random intercept).")
+```
+
+`r ncol(cntf)` of `r ncol(cnt_beta)` taxa passed the prevalence filter. PC1 to PC`r params$n_pc` explain `r paste0(round(var_expl[seq_len(params$n_pc)], 1), "%", collapse = ", ")` of the variance.
+
+```{r}
+#| fig-cap: "Aitchison PCoA, all samples. Grey lines connect each patient’s visits in order."
+#| fig-width: 5
+#| fig-height: 4
+#cols <- c(V0 = "#9e9e9e", V1 = "#2c7bb6", V2 = "#abd9e9", V3 = "#d7191c")
+pchs <- c(V0 = 1, V1 = 16, V2 = 2, V3 = 17)
+
+# geom_path joins points in row order, so sort by patient and visit first
+pd <- meta[order(meta$patient, meta$visit), ]
+
+cols     <- c(V0 = "lightgrey", V1 = "#2B5C8A", V2 = "#abd9e9",V3 = "#C0392B")
+line_col <- "#888888"
+
+p3 <- ggplot(pd, aes(PC1, PC2)) +
+  geom_path(aes(group = patient), colour = line_col, linewidth = 0.3, alpha = 0.3) +
+  geom_point(aes(colour = visit), size = 1.8) +
+  scale_colour_manual(values = cols, name = "Visit") +
+  labs(x = sprintf("PC1 (%.1f%%)", var_expl[1]),
+       y = sprintf("PC2 (%.1f%%)", var_expl[2]),
+       tag = "C") +
+  theme_classic(base_size = 8, base_family = "Arial") +
+  theme(
+    axis.text      = element_text(size = 8, colour = "black"),
+    axis.title     = element_text(size = 8),
+    axis.title.x   = element_text(size = 8, margin = margin(t = 6)),
+    axis.title.y   = element_text(size = 8, margin = margin(r = 6)),
+    legend.title   = element_text(size = 8),
+    legend.text    = element_text(size = 8),
+    axis.line      = element_line(linewidth = 0.3),
+    axis.ticks     = element_line(linewidth = 0.3),
+    plot.tag       = element_text(size = 14, face = "bold", family = "Arial"),
+    legend.position = "bottom"
+  )
+
+p3
+```
+
+```{r}
+# patients with both V1 and V3
+d13 <- meta[meta$visit %in% c("V1", "V3"), ]
+d13 <- d13[d13$patient %in% names(which(table(droplevels(d13$patient)) == 2)), ]
+d13$patient <- droplevels(d13$patient)
+
+set.seed(1)
+pm <- adonis2(dist(X[d13$sample_id, ]) ~ patient + visit, data = d13,
+              by = "terms",
+              permutations = how(nperm = params$n_perm, blocks = d13$patient))
+pm
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 5
+r2_total   <- pm["visit", "R2"]
+r2_partial <- pm["visit", "SumOfSqs"] /
+              (pm["visit", "SumOfSqs"] + pm["Residual", "SumOfSqs"])
+p_perm     <- pm["visit", "Pr(>F)"]
+
+perm_lab <- sprintf("Paired PERMANOVA, V1 vs V3 (n = %d)\nR² = %.3f (within-patient %.1f%%), p = %s",
+                    nlevels(d13$patient), r2_total, 100 * r2_partial,
+                    format.pval(p_perm, digits = 2, eps = 1e-4))
+
+cols     <- c(V0 = "lightgrey", V1 = "#2B5C8A", V2 = "#abd9e9",V3 = "#C0392B")
+line_col <- "#888888"
+
+p3 <- ggplot(pd, aes(PC1, PC2)) +
+  geom_path(aes(group = patient), colour = line_col, linewidth = 0.3, alpha = 0.3) +
+  geom_point(aes(colour = visit,
+                 text = paste0("Patient: ", patient,
+                               "<br>Visit: ", visit,
+                               "<br>PC1: ", round(PC1, 2),
+                               "<br>PC2: ", round(PC2, 2))), size = 2) +
+  scale_colour_manual(values = cols, name = "Visit") +
+  labs(x = sprintf("PC1 (%.1f%%)", var_expl[1]),
+       y = sprintf("PC2 (%.1f%%)", var_expl[2])) +
+  annotate("text", x = -Inf, y = Inf, label = perm_lab,
+           hjust = -0.05, vjust = 1.3, size = 2.5) +
+  theme_classic(base_size = 8, base_family = "Arial") +
+  theme(
+    axis.text      = element_text(size = 8, colour = "black"),
+    axis.title     = element_text(size = 8),
+    axis.title.x   = element_text(size = 8, margin = margin(t = 6)),
+    axis.title.y   = element_text(size = 8, margin = margin(r = 6)),
+    legend.title   = element_text(size = 8),
+    legend.text    = element_text(size = 8),
+    axis.line      = element_line(linewidth = 0.3),
+    axis.ticks     = element_line(linewidth = 0.3),
+    plot.tag       = element_text(size = 14, face = "bold", family = "Arial"),
+    legend.position = "bottom"
+  )
+
+p3
+
+```
+
+```{r}
+save(p3,file = "../Results/figures_dec26/figS5_C.RData")
+```
+
+```{r}
+ggplotly(p3)
+```
+
+These are the taxa that drive each axis. Use them to name what each PC means biologically.
+
+```{r}
+load_tab <- do.call(rbind, lapply(seq_len(params$n_pc), function(k) {
+  l <- pc$rotation[, k]; o <- order(-abs(l))[1:10]
+  data.frame(PC = paste0("PC", k), taxon = names(l)[o], loading = round(l[o], 3))
+}))
+write.csv(load_tab, file.path(params$out_dir, "aitchison_pc_top_loadings.csv"),
+          row.names = FALSE)
+rownames(load_tab) <- NULL
+load_tab
+```
+
+## Model functions
+
+```{r}
+outcomes <- data.frame(
+  var    = c("richness", "shannon", "invsimpson", 
+             paste0("PC", seq_len(params$n_pc))),
+  label  = c("Richness", "Shannon", "Inverse Simpson",
+             paste0("Aitchison PC", seq_len(params$n_pc))),
+  family = c(rep("alpha", 3), rep("beta", params$n_pc)),
+  log    = c(TRUE, TRUE, TRUE, rep(FALSE, params$n_pc)),
+  stringsAsFactors = FALSE)
+
+# Wald CI with Satterthwaite df (lmerTest)
+wald_ci <- function(fit, term) {
+  s <- summary(fit)$coefficients
+  est <- s[term, "Estimate"]; se <- s[term, "Std. Error"]; q <- qt(0.975, s[term, "df"])
+  c(est = est, lo = est - q * se, hi = est + q * se, p = s[term, "Pr(>|t|)"])
+}
+lincomb_ci <- function(fit, L) {
+  r <- contest1D(fit, L); q <- qt(0.975, r$df)
+  c(est = r$Estimate, lo = r$Estimate - q * r$`Std. Error`,
+    hi = r$Estimate + q * r$`Std. Error`, p = r$`Pr(>|t|)`)
+}
+to_scale <- function(v, is_log) { if (is_log) v[1:3] <- 100 * (exp(v[1:3]) - 1); v }
+
+# Model A: two visits, patient random intercept, REML
+model_A <- function(d, y, is_log, v_from = "V1", v_to = "V3") {
+  d <- d[d$visit %in% c(v_from, v_to) & !is.na(d[[y]]), ]
+  d$visit <- relevel(droplevels(d$visit), v_from)
+  d$yy <- if (is_log) log(d[[y]]) else d[[y]]
+  n_pair <- sum(table(droplevels(d$patient)) == 2)
+  if (n_pair < 3) return(NULL)
+  fit <- lmer(yy ~ visit + (1 | patient), data = d, REML = TRUE)
+  c(to_scale(wald_ci(fit, paste0("visit", v_to)), is_log),
+    n_from = sum(d$visit == v_from), n_to = sum(d$visit == v_to), n_paired = n_pair,
+    singular = isSingular(fit), ref_median = median(d[[y]][d$visit == v_from]))
+}
+
+# Model B: segmented, slope change at V1, procedure-visit indicator
+model_B <- function(d, y, is_log) {
+  d <- d[!is.na(d[[y]]), ]
+  d$yy <- if (is_log) log(d[[y]]) else d[[y]]
+  if (length(unique(d$visit)) < 4) return(NULL)
+  fit <- lmer(yy ~ years_from_V1 + t_post + proc + (1 | patient), data = d, REML = TRUE)
+  c(runin  = to_scale(wald_ci(fit, "years_from_V1"), is_log),
+    ondiet = to_scale(lincomb_ci(fit, c(0, 1, 1, 0)), is_log),
+    effect = to_scale(wald_ci(fit, "t_post"), is_log),
+    proc   = to_scale(wald_ci(fit, "proc"), is_log),
+    n_obs = nrow(d), n_pat = length(unique(d$patient)),
+    n_V3 = sum(d$visit == "V3"), singular = isSingular(fit))
+}
+```
+
+```{r}
+comp_pat <- if ("completer" %in% names(meta))
+  unique(meta$patient[meta$completer %in% TRUE]) else
+  unique(meta$patient[meta$visit == "V3"])
+datasets <- list(FAS = meta, completers = meta[meta$patient %in% comp_pat, ])
+if ("adherent" %in% names(meta)) {
+  datasets$adherent     <- meta[meta$patient %in% comp_pat & meta$adherent %in% TRUE, ]
+  datasets$non_adherent <- meta[meta$patient %in% comp_pat & meta$adherent %in% FALSE, ]
+}
+data.frame(dataset = names(datasets),
+           patients = sapply(datasets, function(d) length(unique(d$patient))),
+           samples = sapply(datasets, nrow), row.names = NULL)
+```
+
+## Model A: change from V1 to V3
+
+```{r}
+resA <- list()
+for (i in seq_len(nrow(outcomes))) {
+  o <- outcomes[i, ]
+  for (ds in names(datasets)) {
+    r <- model_A(datasets[[ds]], o$var, o$log)
+    if (!is.null(r)) resA[[length(resA) + 1]] <- data.frame(
+      outcome = o$var, label = o$label, family = o$family,
+      scale = ifelse(o$log, "% change", "native"),
+      dataset = ds, contrast = "V1->V3", t(r))
+  }
+  r <- model_A(datasets$FAS, o$var, o$log, "V0", "V2")
+  if (!is.null(r)) resA[[length(resA) + 1]] <- data.frame(
+    outcome = o$var, label = o$label, family = o$family,
+    scale = ifelse(o$log, "% change", "native"),
+    dataset = "FAS", contrast = "V0->V2 routine", t(r))
+}
+resA <- do.call(rbind, resA)
+
+# Shannon index also as % of the reference-visit median (as for albumin/platelets)
+nat <- resA$outcome == "shannon"
+for (cc in c("est", "lo", "hi"))
+  resA[[paste0(cc, "_pct_ref")]] <- ifelse(nat, 100 * resA[[cc]] / resA$ref_median, NA)
+
+# BH within family on the primary contrast (FAS, V1->V3)
+prim <- resA$dataset == "FAS" & resA$contrast == "V1->V3"
+resA$q_BH <- NA
+for (fam in unique(resA$family)) {
+  idx <- prim & resA$family == fam
+  resA$q_BH[idx] <- p.adjust(resA$p[idx], "BH")
+}
+write.csv(resA, file.path(params$out_dir, "modelA_alpha_beta.csv"), row.names = FALSE)
+
+fmt_ci <- function(e, l, h, d = 2) sprintf(paste0("%.", d, "f (%.", d, "f to %.", d, "f)"), e, l, h)
+fmt_p  <- function(p) ifelse(is.na(p), "", ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
+showA <- data.frame(
+  Outcome = resA$label, Scale = resA$scale, Dataset = resA$dataset,
+  Contrast = resA$contrast,
+  `Estimate (95% CI)` = fmt_ci(resA$est, resA$lo, resA$hi),
+  p = fmt_p(resA$p), q = fmt_p(resA$q_BH),
+  `n ref` = resA$n_from, `n later` = resA$n_to, `n paired` = resA$n_paired,
+  check.names = FALSE)
+kable(showA, caption = "Model A. Hill numbers as % change; Shannon index and Aitchison PCs in native units. q = Benjamini-Hochberg within family, primary contrast (FAS, V1->V3) only.")
+```
+
+```{r}
+forest_gg <- function(df, est = "est", lo = "lo", hi = "hi",
+                      group = "group", label = "label",
+                      xlab = "", main = NULL, xlim = NULL, dodge = 0.15, tag = NULL,
+                      cols = c(FAS          = "#2b70b0",
+                               completers   = "#6db5e7",
+                               adherent     = "#2d9d73",
+                               non_adherent = "#cd641a",
+                               `FAS V0->V2` = "#7f7f7f"),
+                      shapes = c(FAS          = 16,   # filled circle
+                                 completers   = 15,   # filled square
+                                 adherent     = 17,   # triangle up
+                                 non_adherent = 25,   # triangle down
+                                 `FAS V0->V2` = 16),   # filled circle
+                      group_labels = c(FAS          = "FAS",
+                                       completers   = "Completers",
+                                       adherent     = "Adherent",
+                                       non_adherent = "Non-adherent",
+                                       `FAS V0->V2` = "Sensitivity (V0\u2192V2)")) {
+  d <- data.frame(label = df[[label]], group = df[[group]],
+                  est = df[[est]], lo = df[[lo]], hi = df[[hi]])
+  d$label <- factor(d$label, levels = rev(unique(d$label)))
+  d$group <- factor(d$group, levels = intersect(names(cols), unique(d$group)))
+  ng  <- nlevels(d$group)
+  d$y <- as.numeric(d$label) + ((ng + 1) / 2 - as.numeric(d$group)) * dodge
+  nl  <- nlevels(d$label)
+
+  ggplot(d, aes(est, y, colour = group, fill = group, shape = group)) +
+    geom_hline(yintercept = seq_len(nl - 1) + 0.5, colour = "grey92", linewidth = 0.3) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey40", linewidth = 0.3) +
+    geom_segment(aes(x = lo, xend = hi, yend = y), linewidth = 0.5) +
+    geom_point(size = 2) +
+    scale_colour_manual(values = cols,   labels = group_labels, name = NULL) +
+    scale_fill_manual(values = cols,     labels = group_labels, name = NULL) +
+    scale_shape_manual(values = shapes,  labels = group_labels, name = NULL) +
+    scale_y_continuous(breaks = seq_len(nl), labels = levels(d$label),
+                       expand = expansion(add = 0.5)) +
+    coord_cartesian(xlim = xlim) +
+    labs(x = xlab, y = NULL, title = main, tag = tag) +
+    theme_classic(base_size = 8, base_family = "Arial") +
+    theme(
+      axis.text    = element_text(size = 8, colour = "black"),
+      axis.title   = element_text(size = 8),
+      axis.title.x = element_text(size = 8, margin = margin(t = 6)),
+      legend.text  = element_text(size = 8),
+      plot.title   = element_text(size = 9, face = "bold", hjust = 0.5),
+      plot.tag     = element_text(size = 14, face = "bold", family = "Arial"),
+      axis.line    = element_line(linewidth = 0.3),
+      axis.ticks   = element_line(linewidth = 0.3),
+      axis.ticks.y = element_blank(),
+      legend.position = "bottom"
+    )
+}
+
+```
+
+```{r}
+#| fig-cap: "Model A, alpha diversity: % change from V1 to V3 with 95% CI, and the routine-visit V0 to V2 contrast."
+#| fig-width: 7
+#| fig-height: 5
+pA <- resA[resA$scale == "% change", ]
+pA$group <- ifelse(pA$contrast == "V0->V2 routine", "FAS V0->V2", pA$dataset)
+outcome_names <- c(richness   = "Observed richness",
+                   shannon    = "Shannon",
+                   invsimpson = "Inverse Simpson")
+
+pA$label <- unname(ifelse(pA$label %in% names(outcome_names),
+                          outcome_names[pA$label], pA$label))
+forest_gg(pA, xlab = "% change from V1 to V3", tag = "A")
+```
+
+```{r}
+p1 <- forest_gg(pA, xlab = "% change from V1 to V3")
+save(p1,file = "../Results/figures_dec26/figS5_A.RData")
+```
+
+```{r}
+#| fig-cap: "Model A, Aitchison PC scores (native units): change from V1 to V3 with 95% CI, and the routine-visit V0 to V2 contrast."
+#| fig-width: 7
+#| fig-height: 6
+pN <- resA[grepl("^PC", resA$outcome), ]
+pN$group <- ifelse(pN$contrast == "V0->V2 routine", "FAS V0->V2", pN$dataset)
+outcome_names <- c(`Aitchison PC1`   = "PC1",
+                   `Aitchison PC2`    = "PC2",
+                   `Aitchison PC3` = "PC3")
+
+pN$label <- unname(ifelse(pN$label %in% names(outcome_names),
+                          outcome_names[pN$label], pN$label))
+forest_gg(pN, xlab = "Change in PC score (V1 to V3)")
+```
+
+```{r}
+p4 <- forest_gg(pN, xlab ="Change in PC score (V1 to V3)")
+save(p4,file = "../Results/figures_dec26/figS5_D.RData")
+```
+
+## Adherent versus non-adherent
+
+Among completers with an adherence class, does the V1→V3 change differ between on-diet adherent and non-adherent patients? Model: `outcome ~ visit × adherent + (1 | patient)`, REML, visits V1 and V3. The interaction is the difference in change (adherent minus non-adherent): for log-scale outcomes the ratio of the two fold-changes, in %; for PC scores in native units. Positive means a larger increase (or smaller decrease) in adherent patients. With few non-adherent patients this test has little power; read it together with the subgroup estimates in the Model A table.
+
+```{r}
+model_int <- function(d, y, is_log) {
+  d <- d[d$visit %in% c("V1", "V3") & !is.na(d[[y]]) & !is.na(d$adherent), ]
+  d$visit <- relevel(droplevels(d$visit), "V1")
+  d$adh   <- factor(ifelse(d$adherent, "adherent", "non_adherent"),
+                    levels = c("non_adherent", "adherent"))
+  if (nlevels(droplevels(d$adh)) < 2) return(NULL)
+  d$yy <- if (is_log) log(d[[y]]) else d[[y]]
+  fit <- lmer(yy ~ visit * adh + (1 | patient), data = d, REML = TRUE)
+  pr <- names(which(table(droplevels(d$patient)) == 2))
+  ga <- unique(d[d$patient %in% pr, c("patient", "adh")])
+  c(to_scale(wald_ci(fit, "visitV3:adhadherent"), is_log),
+    n_adh = sum(ga$adh == "adherent"), n_non = sum(ga$adh == "non_adherent"))
+}
+
+resI <- list()
+for (i in seq_len(nrow(outcomes))) {
+  o <- outcomes[i, ]
+  r <- model_int(datasets$completers, o$var, o$log)
+  if (!is.null(r)) resI[[length(resI) + 1]] <- data.frame(
+    outcome = o$var, label = o$label, family = o$family,
+    scale = ifelse(o$log, "% (ratio of fold-changes)", "native"), t(r))
+}
+resI <- do.call(rbind, resI)
+resI$q_BH <- ave(resI$p, resI$family, FUN = function(p) p.adjust(p, "BH"))
+write.csv(resI, file.path(params$out_dir, "adherence_interaction.csv"), row.names = FALSE)
+
+showI <- data.frame(
+  Outcome = resI$label, Scale = resI$scale,
+  `Difference in change (95% CI)` = fmt_ci(resI$est, resI$lo, resI$hi),
+  p = fmt_p(resI$p), q = fmt_p(resI$q_BH),
+  `n adherent` = resI$n_adh, `n non-adherent` = resI$n_non,
+  check.names = FALSE)
+kable(showI, caption = "Visit × adherence interaction, completers, V1 and V3. q = Benjamini-Hochberg within family. n = patients with both V1 and V3.")
+```
+
+```{r}
+#| fig-cap: "Per-patient change from V1 to V3 by adherence group (completers with both visits). Lines join each patient's V1 and V3 values."
+#| fig-width: 9
+#| fig-height: 4.5
+adh_long <- datasets$completers %>%
+  filter(visit %in% c("V1", "V3"), !is.na(adherent)) %>%
+  group_by(patient) %>% filter(n() == 2) %>% ungroup() %>%
+  mutate(group = factor(ifelse(adherent, "On-diet adherent", "Non-adherent"),
+                        levels = c("On-diet adherent", "Non-adherent"))) %>%
+  pivot_longer(c(richness, shannon, invsimpson), names_to = "measure", values_to = "value") %>%
+  mutate(measure = factor(measure, levels = c("richness", "shannon", "invsimpson"),
+                          labels = c("Observed richness", "Shannon", "Inverse Simpson")))
+
+ggplot(adh_long, aes(visit, value, colour = group)) +
+  geom_line(aes(group = patient), alpha = 0.5) +
+  geom_point(size = 1.6) +
+  scale_colour_manual(values = c("On-diet adherent" = "#2c7bb6", "Non-adherent" = "#d7191c"),
+                      name = NULL) +
+  scale_y_log10() +
+  facet_grid(measure ~ group, scales = "free_y") +
+  labs(x = NULL, y = "Value (log scale)") +
+  theme_classic() +
+  theme(strip.background = element_blank(), strip.text = element_text(face = "bold"),
+        legend.position = "none")
+```
+
+## Model B: segmented run-in model
+
+```{r}
+resB <- list()
+for (i in seq_len(nrow(outcomes))) {
+  o <- outcomes[i, ]
+  r <- model_B(datasets$FAS, o$var, o$log)
+  if (!is.null(r)) resB[[length(resB) + 1]] <- data.frame(
+    outcome = o$var, label = o$label, family = o$family,
+    scale = ifelse(o$log, "% per year", "native units per year"),
+    dataset = "FAS", t(r))
+}
+resB <- do.call(rbind, resB)
+resB$effect.q_BH <- ave(resB$effect.p, resB$family, FUN = function(p) p.adjust(p, "BH"))
+write.csv(resB, file.path(params$out_dir, "modelB_alpha_beta.csv"), row.names = FALSE)
+
+showB <- data.frame(
+  Outcome = resB$label, Scale = resB$scale,
+  `Run-in slope` = fmt_ci(resB$runin.est, resB$runin.lo, resB$runin.hi),
+  `On-diet slope` = fmt_ci(resB$ondiet.est, resB$ondiet.lo, resB$ondiet.hi),
+  `Intervention effect` = fmt_ci(resB$effect.est, resB$effect.lo, resB$effect.hi),
+  p = fmt_p(resB$effect.p), q = fmt_p(resB$effect.q_BH),
+  `Procedure-visit shift` = fmt_ci(resB$proc.est, resB$proc.lo, resB$proc.hi),
+  `n obs` = resB$n_obs, `n pts` = resB$n_pat, `n V3` = resB$n_V3,
+  check.names = FALSE)
+kable(showB, caption = "Model B, full analysis set. The intervention effect is the on-diet slope minus the run-in slope. Hill numbers are in % per year; the procedure-visit shift is in % for Hill numbers and native units otherwise. q = Benjamini-Hochberg within family.")
+```
+
+```{r}
+#| fig-cap: "Model B: run-in and on-diet slopes per year with 95% CI (full analysis set)."
+#| fig-width: 10
+#| fig-height: 5
+longB <- rbind(
+  data.frame(label = resB$label, group = "Run-in",
+             est = resB$runin.est,  lo = resB$runin.lo,  hi = resB$runin.hi),
+  data.frame(label = resB$label, group = "On diet",
+             est = resB$ondiet.est, lo = resB$ondiet.lo, hi = resB$ondiet.hi))
+
+outcome_names <- c(richness   = "Observed richness",
+                   shannon    = "Shannon",
+                   invsimpson = "Inverse Simpson",
+                   `Aitchison PC1`   = "PC1",
+                   `Aitchison PC2`    = "PC2",
+                   `Aitchison PC3` = "PC3")
+
+groups_names <- c(`Run-in`   = "Run-in slope",
+                   `On diet`    = "On-diet slope")
+
+longB$label <- unname(ifelse(longB$label %in% names(outcome_names),
+                          outcome_names[longB$label], longB$label))
+
+longB$group <- unname(ifelse(longB$group %in% names(groups_names),
+                          groups_names[longB$group], longB$group))
+
+
+p2 <- forest_gg(longB, 
+          xlab = "Slope (% per year)", dodge = 0.2,
+          cols   = c(`Run-in slope` = "#a9a9a9", `On-diet slope` = "#2b70b0"),
+          shapes = c(`Run-in slope` = 15, `On-diet slope` = 16))
+
+p2
+```
+
+```{r}
+save(p2,file = "../Results/figures_dec26/figS5_B.RData")
+```
+
+### Does the diet effect differ by adherence?
+
+The subgroup estimates above are fitted separately. To test the difference directly, Model B is fitted in completers with an adherence class, with every term interacting with adherence: `outcome ~ (time + time after V1 + procedure) × adherent + (1 | patient)`. The `time after V1 × adherent` term is the difference in intervention effect, adherent minus non-adherent (for log-scale outcomes the ratio of the two yearly fold-changes, in %).
+
+```{r}
+model_B_int <- function(d, y, is_log) {
+  d <- d[!is.na(d[[y]]) & !is.na(d$adherent), ]
+  d$adh <- factor(ifelse(d$adherent, "adherent", "non_adherent"),
+                  levels = c("non_adherent", "adherent"))
+  if (nlevels(droplevels(d$adh)) < 2) return(NULL)
+  d$yy <- if (is_log) log(d[[y]]) else d[[y]]
+  fit <- lmer(yy ~ (years_from_V1 + t_post + proc) * adh + (1 | patient),
+              data = d, REML = TRUE)
+  c(to_scale(wald_ci(fit, "t_post:adhadherent"), is_log),
+    n_adh = length(unique(d$patient[d$adh == "adherent"])),
+    n_non = length(unique(d$patient[d$adh == "non_adherent"])),
+    singular = isSingular(fit))
+}
+
+resBI <- list()
+for (i in seq_len(nrow(outcomes))) {
+  o <- outcomes[i, ]
+  r <- tryCatch(model_B_int(datasets$completers, o$var, o$log), error = function(e) NULL)
+  if (!is.null(r)) resBI[[length(resBI) + 1]] <- data.frame(
+    outcome = o$var, label = o$label, family = o$family,
+    scale = ifelse(o$log, "% per year (ratio)", "native units per year"), t(r))
+}
+resBI <- do.call(rbind, resBI)
+resBI$q_BH <- ave(resBI$p, resBI$family, FUN = function(p) p.adjust(p, "BH"))
+write.csv(resBI, file.path(params$out_dir, "modelB_adherence_interaction.csv"), row.names = FALSE)
+
+kable(data.frame(
+  Outcome = resBI$label, Scale = resBI$scale,
+  `Difference in intervention effect (95% CI)` = fmt_ci(resBI$est, resBI$lo, resBI$hi),
+  p = fmt_p(resBI$p), q = fmt_p(resBI$q_BH),
+  `n adherent` = resBI$n_adh, `n non-adherent` = resBI$n_non,
+  check.names = FALSE),
+  caption = "Model B × adherence, completers. Positive = steeper rise (or flatter fall) after diet start in adherent than in non-adherent patients. q = Benjamini-Hochberg within family.")
+```
+
+```{r}
+# Intervention effect (on-diet minus run-in slope) in each adherence group,
+# and the difference, from one Model B with every term x adherence
+eff_by_adh <- function(d, y, is_log) {
+  d <- d[!is.na(d[[y]]) & !is.na(d$adherent), ]
+  d$adh <- factor(ifelse(d$adherent, "adherent", "non_adherent"),
+                  levels = c("non_adherent", "adherent"))
+  d$yy  <- if (is_log) log(d[[y]]) else d[[y]]
+  fit <- lmer(yy ~ (years_from_V1 + t_post + proc) * adh + (1 | patient),
+              data = d, REML = TRUE)
+  b <- names(fixef(fit))
+  L_non <- as.numeric(b == "t_post")                              # non-adherent
+  L_adh <- as.numeric(b %in% c("t_post", "t_post:adhadherent"))   # adherent
+  L_dif <- as.numeric(b == "t_post:adhadherent")                  # difference
+  rbind(`Non-adherent`               = to_scale(lincomb_ci(fit, L_non), is_log),
+        `Adherent`                   = to_scale(lincomb_ci(fit, L_adh), is_log),
+        `Difference (adh - non-adh)` = to_scale(lincomb_ci(fit, L_dif), is_log))
+}
+
+effB_adh <- do.call(rbind, lapply(seq_len(nrow(outcomes)), function(i) {
+  o <- outcomes[i, ]
+  r <- tryCatch(eff_by_adh(datasets$completers, o$var, o$log), error = function(e) NULL)
+  if (is.null(r)) return(NULL)
+  data.frame(outcome = o$var, label = o$label, family = o$family,
+             group = rownames(r), r, row.names = NULL)
+}))
+write.csv(effB_adh, file.path(params$out_dir, "modelB_effect_by_adherence.csv"), row.names = FALSE)
+
+cols_adh   <- c(`Adherent` = "#2c7bb6", `Non-adherent` = "#d7191c",
+                `Difference (adh - non-adh)` = "#18222f")
+shapes_adh <- c(`Adherent` = 16, `Non-adherent` = 17,
+                `Difference (adh - non-adh)` = 18)
+```
+
+```{r}
+#| fig-cap: "Model B intervention effect for alpha diversity in on-diet adherent and non-adherent completers, and their difference, with 95% CI."
+#| fig-width: 7
+#| fig-height: 4.5
+forest_gg(effB_adh[effB_adh$family == "alpha", ], dodge = 0.22,
+          cols = cols_adh, shapes = shapes_adh,
+          xlab = "Intervention effect (% per year)")
+```
+
+```{r}
+#| fig-cap: "Model B intervention effect for the Aitchison PC scores in on-diet adherent and non-adherent completers, and their difference, with 95% CI."
+#| fig-width: 7
+#| fig-height: 4.5
+forest_gg(effB_adh[effB_adh$family == "beta", ], dodge = 0.22,
+          cols = cols_adh, shapes = shapes_adh,
+          xlab = "Intervention effect (PC score per year)")
+```
+
+::: callout-note
+### How to read Model B with four fixed visits
+
+Model B has four fixed effects (intercept, run-in slope, slope change, procedure-visit indicator). With four visits at nominal times, these exactly fit the four visit means. The intervention effect therefore reduces to
+
+$$\hat\beta_{\text{post}} = 2\left[(\bar y_{V3}-\bar y_{V1}) - (\bar y_{V2}-\bar y_{V0})\right],$$
+
+a difference-in-differences between the procedure-to-procedure change and the routine-to-routine change. The procedure-visit shift cancels within each pair, and a steady run-in trend cancels between the two pairs. The model assumes the preparation shift is the same size at V1 and V3, and it cannot test that assumption. With actual sampling dates (`years_from_V1`), the model is no longer exactly fitted, but this reading still holds approximately.
+
+:::
+
+## Whole-profile tests (all taxa, Aitchison geometry)
+
+The PC-axis models above keep single-visit patients but only look at the leading axes. The tests below use the whole CLR profile and need paired samples.
+
+- **A, paired PERMANOVA:** V1 vs V3, with permutations within patient. This is the same design as the volatilome analysis.
+- **A, sign-flip:** each patient’s CLR shift d = x~V3~ − x~V1~. The statistic is the squared Aitchison norm of the mean shift, tested by random sign flips per patient.
+- **B, sign-flip:** d = (x~V3~ − x~V1~) − (x~V2~ − x~V0~). This is the multivariate equivalent of the Model B intervention effect from the box above. It uses patients with all four visits.
+- **Adherent vs non-adherent:** the squared Aitchison distance between the two groups' mean V1→V3 shifts, tested by permuting the adherence labels across completers.
+
+```{r}
+signflip <- function(D, nperm = params$n_perm) {
+  obs  <- sum(colMeans(D)^2)
+  null <- replicate(nperm, {
+    s <- sample(c(-1, 1), nrow(D), replace = TRUE); sum(colMeans(D * s)^2) })
+  c(n = nrow(D), stat = obs, p = (1 + sum(null >= obs)) / (nperm + 1))
+}
+clr_of <- function(p, v) {
+  id <- meta$sample_id[meta$patient == p & meta$visit == v]
+  if (length(id) == 1) X[id, ] else NULL
+}
+shift <- function(p, a, b) { xa <- clr_of(p, a); xb <- clr_of(p, b)
+  if (is.null(xa) || is.null(xb)) NULL else xb - xa }
+pats <- levels(droplevels(meta$patient))
+
+whole <- list()
+for (ds in names(datasets)) {
+  pp <- intersect(pats, as.character(unique(datasets[[ds]]$patient)))
+  d13 <- datasets[[ds]][datasets[[ds]]$visit %in% c("V1", "V3"), ]
+  d13 <- d13[d13$patient %in% names(which(table(droplevels(d13$patient)) == 2)), ]
+  if (length(unique(d13$patient)) >= 5) {
+    d13$patient <- droplevels(d13$patient)
+    a <- adonis2(dist(X[d13$sample_id, ]) ~ visit, data = d13,
+                 permutations = how(nperm = params$n_per, blocks = d13$patient))
+    whole[[length(whole) + 1]] <- data.frame(dataset = ds,
+      test = "A: paired PERMANOVA V1 vs V3", n = length(unique(d13$patient)),
+      statistic = sprintf("R2 = %.3f", a$R2[1]), p = a$`Pr(>F)`[1])
+  }
+  DA <- do.call(rbind, lapply(pp, shift, "V1", "V3"))
+  if (!is.null(DA) && nrow(DA) >= 5) { s <- signflip(DA)
+    whole[[length(whole) + 1]] <- data.frame(dataset = ds,
+      test = "A: sign-flip V1->V3", n = s[["n"]],
+      statistic = sprintf("||mean d||2 = %.2f", s[["stat"]]), p = s[["p"]]) }
+  if (ds %in% c("FAS", "completers")) {
+    DB <- do.call(rbind, lapply(pp, function(p) {
+      a <- shift(p, "V1", "V3"); b <- shift(p, "V0", "V2")
+      if (is.null(a) || is.null(b)) NULL else a - b }))
+    if (!is.null(DB) && nrow(DB) >= 5) { s <- signflip(DB)
+      whole[[length(whole) + 1]] <- data.frame(dataset = ds,
+        test = "B: sign-flip (V3-V1)-(V2-V0)", n = s[["n"]],
+        statistic = sprintf("||mean d||2 = %.2f", s[["stat"]]), p = s[["p"]]) }
+  }
+}
+# Adherent vs non-adherent: difference in mean V1->V3 CLR shift, labels permuted across patients
+pa <- unique(datasets$completers[!is.na(datasets$completers$adherent), c("patient", "adherent")])
+sh <- lapply(as.character(pa$patient), shift, "V1", "V3")
+ok <- !sapply(sh, is.null)
+if (sum(ok) >= 5 && length(unique(pa$adherent[ok])) == 2) {
+  D <- do.call(rbind, sh[ok]); g <- pa$adherent[ok]
+  stat <- function(g) sum((colMeans(D[g, , drop = FALSE]) - colMeans(D[!g, , drop = FALSE]))^2)
+  obs  <- stat(g); null <- replicate(params$n_perm, stat(sample(g)))
+  whole[[length(whole) + 1]] <- data.frame(dataset = "completers",
+    test = "Adherent vs non-adherent: difference in V1->V3 shift", n = sum(ok),
+    statistic = sprintf("||diff||2 = %.2f (%d vs %d)", obs, sum(g), sum(!g)),
+    p = (1 + sum(null >= obs)) / (params$n_perm + 1))
+}
+whole <- do.call(rbind, whole)
+write.csv(whole, file.path(params$out_dir, "whole_profile_tests.csv"), row.names = FALSE)
+whole$p <- fmt_p(whole$p)
+kable(whole, caption = sprintf("Whole-profile tests, %d permutations. With few patients (e.g. non-adherent), the permutation set is enumerated completely and the smallest attainable p is limited.", params$n_per))
+```
+
+```{r}
+# Per-patient shift vectors for each test
+shifts_for <- function(d, type) {
+  pp <- as.character(unique(d$patient))
+  D <- lapply(pp, function(p) {
+    a <- shift(p, "V1", "V3")
+    if (type == "A") return(a)
+    b <- shift(p, "V0", "V2")
+    if (is.null(a) || is.null(b)) NULL else a - b
+  })
+  ok <- !sapply(D, is.null)
+  list(D = do.call(rbind, D[ok]), patient = pp[ok])
+}
+
+# Sign-flip test that keeps the null distribution
+signflip_null <- function(D, nperm = params$n_perm) {
+  obs  <- sum(colMeans(D)^2)
+  null <- replicate(nperm, sum(colMeans(D * sample(c(-1, 1), nrow(D), replace = TRUE))^2))
+  list(obs = obs, null = null, p = (1 + sum(null >= obs)) / (nperm + 1))
+}
+
+runs <- list(
+  "FAS | A: V1->V3"               = shifts_for(datasets$FAS, "A"),
+  "FAS | B: (V3-V1)-(V2-V0)"      = shifts_for(datasets$FAS, "B"),
+  "Adherent | A: V1->V3"          = shifts_for(datasets$adherent, "A"),
+  "Adherent | B: (V3-V1)-(V2-V0)" = shifts_for(datasets$adherent, "B"))
+
+sf <- imap(runs, function(r, nm) {
+  s <- signflip_null(r$D)
+  list(null = tibble(test = nm, stat = s$null),
+       obs  = tibble(test = nm, obs = s$obs, p = s$p, n = nrow(r$D)))
+})
+sf_null <- map_dfr(sf, "null"); sf_obs <- map_dfr(sf, "obs")
+sf_null$test <- factor(sf_null$test, levels = names(runs))
+sf_obs$test  <- factor(sf_obs$test,  levels = names(runs))
+
+# Each patient's shift projected on the shared direction (leave-one-out:
+# the direction comes from the OTHER patients, so no patient is scored
+# against a direction it helped to build)
+proj <- imap_dfr(runs[c("FAS | A: V1->V3", "FAS | B: (V3-V1)-(V2-V0)")], function(r, nm) {
+  D <- r$D; n <- nrow(D)
+  score <- sapply(seq_len(n), function(i) {
+    u <- colMeans(D[-i, , drop = FALSE]); sum(D[i, ] * u) / sqrt(sum(u^2))
+  })
+  tibble(test = nm, patient = r$patient, score = score)
+}) %>%
+  left_join(distinct(meta, patient = as.character(patient), adherent), by = "patient") %>%
+  mutate(group = case_when(is.na(adherent) ~ "Not classified",
+                           adherent ~ "On-diet adherent", TRUE ~ "Non-adherent"),
+         test = factor(test, levels = names(runs))) %>%
+  group_by(test) %>% arrange(score, .by_group = TRUE) %>%
+  mutate(rank = row_number(), pct_pos = mean(score > 0)) %>% ungroup()
+```
+
+```{r}
+#| fig-cap: "Sign-flip tests: distribution of the statistic under random sign flips (grey) and the observed value (red line)."
+#| fig-width: 9
+#| fig-height: 6
+p5 <- ggplot(sf_null, aes(stat)) +
+  geom_histogram(bins = 50, fill = "grey75", colour = NA) +
+  geom_vline(data = sf_obs, aes(xintercept = obs), colour = "#d7191c", linewidth = 0.9) +
+  geom_text(data = sf_obs, aes(x = -Inf, y = Inf,
+          label = sprintf("p = %.3f,\nn = %d", p, n)),
+          hjust = -0.05, vjust = 1.3, size = 7 / .pt, colour = "#d7191c") +
+  facet_wrap(~ test, scales = "free", ncol = 2) +
+  labs(x = "||mean shift||^2 (squared length of the average shift)", y = "Permutations") +
+  theme_classic(base_size = 8, base_family = "Arial") +
+    theme(
+      axis.text    = element_text(size = 8, colour = "black"),
+      strip.text = element_text(face = "bold"),
+      strip.background = element_blank(),
+      axis.title   = element_text(size = 8),
+      axis.title.x = element_text(size = 8, margin = margin(t = 6)),
+      legend.text  = element_text(size = 8),
+      plot.title   = element_text(size = 9, face = "bold", hjust = 0.5),
+      plot.tag     = element_text(size = 14, face = "bold", family = "Arial"),
+      axis.line    = element_line(linewidth = 0.3),
+      axis.ticks   = element_line(linewidth = 0.3),
+      axis.ticks.y = element_blank(),
+      legend.position = "bottom"
+    )
+
+p5
+```
+
+```{r}
+save(p5,file = "../Results/figures_dec26/figS5_E.RData")
+```
+
+```{r}
+#| fig-cap: "Each patient's compositional shift projected on the direction shared by the other patients. Bars above zero move with the group."
+#| fig-width: 10
+#| fig-height: 4.5
+
+p6 <- ggplot(proj, aes(rank, score, fill = group)) +
+  geom_col(width = 0.85) +
+  geom_hline(yintercept = 0, colour = "grey30") +
+  geom_text(data = distinct(proj, test, pct_pos),
+            aes(x = 1, y = Inf, 
+                label = sprintf("%.0f%% of patients move\nin the shared direction", 100 * pct_pos)),
+            inherit.aes = FALSE, hjust = 0, vjust = 1.5, size = 3.4) +
+  scale_fill_manual(values = c("On-diet adherent" = "#2d9d73", 
+                               "Non-adherent" = "#cd641a",
+                               "Not classified" = "grey70"), name = NULL) +
+  facet_wrap(~ test, scales = "free_x") +
+  labs(x = "Patients, ordered", 
+       y = "Shift along the shared direction (CLR units)") +
+  theme_classic(base_size = 8, base_family = "Arial") +
+    theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      strip.text = element_text(face = "bold"),
+      strip.background = element_blank(),
+      axis.title   = element_text(size = 8),
+      axis.title.x = element_text(size = 8, margin = margin(t = 6)),
+      legend.text  = element_text(size = 8),
+      plot.title   = element_text(size = 9, face = "bold", hjust = 0.5),
+      plot.tag     = element_text(size = 14, face = "bold", family = "Arial"),
+      axis.line    = element_line(linewidth = 0.3),
+      axis.ticks   = element_line(linewidth = 0.3),
+      axis.ticks.y = element_blank(),
+      legend.position = "bottom"
+    )
+```
+```{r}
+save(p6,file = "../Results/figures_dec26/figS5_F.RData")
+```
+
+### Within-patient compositional drift
+
+This shows each patient’s Aitchison distance between visits. If the diet moves the community more than its usual instability does, V1→V3 should be larger than the run-in V0→V1 and the routine V0→V2 distances.
+
+```{r}
+#| fig-cap: "Within-patient Aitchison distance between visits. Lines connect the same patient."
+#| fig-width: 7
+#| fig-height: 5
+drift <- do.call(rbind, lapply(pats, function(p) {
+  f <- function(a, b) { s <- shift(p, a, b); if (is.null(s)) NA else sqrt(sum(s^2)) }
+  data.frame(patient = p, `V0-V1 run-in` = f("V0", "V1"), `V1-V2` = f("V1", "V2"),
+             `V1-V3 on diet` = f("V1", "V3"), `V0-V2 routine` = f("V0", "V2"),
+             check.names = FALSE)
+}))
+write.csv(drift, file.path(params$out_dir, "within_patient_aitchison_drift.csv"),
+          row.names = FALSE)
+
+w   <- wilcox.test(drift$`V1-V3 on diet`, drift$`V0-V1 run-in`, paired = TRUE)
+n_w <- sum(complete.cases(drift[, c("V1-V3 on diet", "V0-V1 run-in")]))
+w_lab <- sprintf("On diet vs run-in: paired Wilcoxon p = %s (n = %d)",
+                 format.pval(w$p.value, digits = 2, eps = 1e-4), n_w)
+
+drift_long <- pivot_longer(drift, -patient, names_to = "interval", values_to = "distance")
+drift_long$interval <- factor(drift_long$interval, levels = colnames(drift)[-1])
+drift_long <- drift_long[!is.na(drift_long$distance), ]
+
+ggplot(drift_long, aes(interval, distance)) +
+  geom_line(aes(group = patient), colour = "grey40", alpha = 0.25) +
+  stat_boxplot(geom = "errorbar", width = 0.2, colour = "#2c7bb6") +
+  geom_boxplot(width = 0.5, colour = "#2c7bb6", fill = "white", outlier.shape = NA) +
+  labs(x = NULL, y = "Aitchison distance", caption = w_lab) +
+  theme_classic() +
+  theme(plot.caption = element_text(hjust = 0, size = 9))
+```
+
+Paired Wilcoxon test, on-diet (V1→V3) versus run-in (V0→V1) drift: p = `r fmt_p(w$p.value)`, n = `r n_w` patients. The run-in interval is six months and the on-diet interval is twelve, so some extra drift is expected from time alone. Read this test descriptively.
+
+```{r}
+wilcox.test(drift$`V1-V2`, drift$`V0-V1 run-in`, paired = TRUE)
+```
+
+## Output files
+
+All tables are written to `r params$out_dir`/:
+
+```{r}
+write.csv(meta, file.path(params$out_dir, "per_sample_alpha_and_PCs.csv"), row.names = FALSE)
+data.frame(file = list.files(params$out_dir))
+```
+
+## Session info
+
+```{r}
+sessionInfo()
+```
